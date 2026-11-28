@@ -1,0 +1,24 @@
+# Node
+**/node_modules/
+**/dist/
+**/.vite/
+**/temp-vite/
+
+# Python
+**/venv/
+**/__pycache__/
+*.pyc
+
+# Secrets
+.env
+.env.*
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Editors and OS
+.vscode/
+.DS_Store
+Thumbs.db

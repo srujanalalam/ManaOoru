@@ -1,15 +1,21 @@
 
 import os
+import tempfile
 from datetime import datetime, timezone, timedelta
 from functools import wraps
-
+from translator import translate_to_english
 import jwt
-
 from flask import Flask, jsonify, request, g
 from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
+# Increase Hugging Face download timeouts before importing Whisper.
+os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] = "300"
+os.environ["HF_HUB_ETAG_TIMEOUT"] = "60"
+
+from faster_whisper import WhisperModel
 
 from database import get_connection, initialize_database
+from classifier import classify_complaint
 
 
 # ==========================================
@@ -28,59 +34,84 @@ app.config["SECRET_KEY"] = os.environ.get(
     "dev-only-change-this-secret-before-deployment"
 )
 
+app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024
+
 TOKEN_EXPIRY_HOURS = 24
 
 VALID_STATUSES = ["Pending", "In Progress", "Resolved"]
 
+CLASSIFIER_CATEGORY_MAP = {
+    "Garbage": "Garbage",
+    "Road damage": "Roads",
+    "Streetlight": "Streetlights",
+    "Water supply": "Water",
+    "Drainage": "Drainage"
+}
+
+
 # ==========================================
-# CREATE FIXED ADMIN ACCOUNT
+# FASTER-WHISPER MODEL
 # ==========================================
 
-def create_admin_account():
+_whisper_model = None
 
-    name = os.environ.get("ADMIN_NAME", "ManaOoru Admin").strip()
-    email = os.environ.get(
-        "ADMIN_EMAIL", "admin@manaooru.com"
-    ).strip().lower()
 
-    password = os.environ.get("ADMIN_PASSWORD")
+def get_whisper_model():
+    global _whisper_model
 
-    if not password or len(password) < 12:
-        raise ValueError(
-            "Set ADMIN_PASSWORD to a password of at least 12 characters."
+    if _whisper_model is None:
+        app.logger.info("Loading Faster-Whisper multilingual model...")
+
+        _whisper_model = WhisperModel(
+            "base",
+            device="cpu",
+            compute_type="int8"
         )
 
-    connection = get_connection()
+        app.logger.info("Faster-Whisper model is ready.")
 
-    try:
-        existing = connection.execute(
-            "SELECT user_id, role FROM users WHERE email = ?",
-            (email,)
-        ).fetchone()
+    return _whisper_model
 
-        if existing:
-            if existing["role"] == "admin":
-                print("Admin account already exists!")
-                return
 
-            raise ValueError(
-                "This email belongs to a normal user. "
-                "Choose a different admin email."
+# ==========================================
+# FASTER-WHISPER MODEL
+# ==========================================
+
+_whisper_model = None
+
+def get_whisper_model():
+    global _whisper_model
+
+    if _whisper_model is None:
+        app.logger.info("Loading Faster-Whisper multilingual model...")
+
+        try:
+            _whisper_model = WhisperModel(
+                "base",
+                device="cpu",
+                compute_type="int8",
+                download_root=os.path.join(
+                    os.path.dirname(__file__),
+                    "whisper_models"
+                )
             )
 
-        password_hash = generate_password_hash(password)
+            app.logger.info(
+                "Faster-Whisper model loaded successfully!"
+            )
 
-        connection.execute("""
-            INSERT INTO users (name, email, password_hash, role)
-            VALUES (?, ?, ?, 'admin')
-        """, (name, email, password_hash))
+        except Exception as error:
+            app.logger.exception(
+                "Unable to download or load Whisper model."
+            )
 
-        connection.commit()
+            raise RuntimeError(
+                "Unable to load the speech recognition model. "
+                "Check your internet connection and try again."
+            ) from error
 
-        print("Admin account created successfully!")
+    return _whisper_model
 
-    finally:
-        connection.close()
 # ==========================================
 # JWT TOKEN
 # ==========================================
@@ -196,6 +227,193 @@ def health():
 
 
 # ==========================================
+# MULTILINGUAL VOICE TRANSCRIPTION
+# ==========================================
+
+@app.route("/api/transcribe", methods=["POST"])
+@token_required
+def transcribe_voice():
+
+    if "audio" not in request.files:
+        return jsonify({
+            "error": "Voice recording is missing."
+        }), 400
+
+    audio_file = request.files["audio"]
+
+    if not audio_file or not audio_file.filename:
+        return jsonify({
+            "error": "Please record your complaint before stopping."
+        }), 400
+
+    temp_path = None
+
+    try:
+        # Save the uploaded recording temporarily.
+        with tempfile.NamedTemporaryFile(
+            delete=False,
+            suffix=".webm"
+        ) as temp_audio:
+
+            audio_file.save(temp_audio)
+            temp_path = temp_audio.name
+
+        # Load the multilingual model on the first request.
+        model = get_whisper_model()
+
+        # Whisper automatically detects the spoken language.
+        segments, info = model.transcribe(
+            temp_path,
+            beam_size=5,
+            vad_filter=True
+        )
+
+        transcript = " ".join(
+            segment.text.strip()
+            for segment in segments
+        ).strip()
+
+        if not transcript:
+            return jsonify({
+                "error": "No clear speech was detected. Please try speaking again."
+            }), 422
+        
+        print("WHISPER DETECTED LANGUAGE:", info.language)
+        print("WHISPER LANGUAGE PROBABILITY:", info.language_probability)
+        print("WHISPER TRANSCRIPT:", transcript)
+
+        return jsonify({
+            "transcript": transcript,
+            "language": info.language or "unknown",
+            "language_probability": round(
+                float(info.language_probability or 0), 4
+            )
+        }), 200
+
+    except Exception:
+        app.logger.exception("Voice transcription failed")
+
+        return jsonify({
+            "error": "Voice transcription failed. Please try recording again."
+        }), 500
+
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+@app.errorhandler(413)
+def file_too_large(_error):
+
+    return jsonify({
+        "error": "The voice recording is too large. Please record a shorter complaint."
+    }), 413
+
+
+# ==========================================
+# AI COMPLAINT CLASSIFICATION
+# ==========================================
+
+@app.route("/api/classify", methods=["POST"])
+@token_required
+def classify_complaint_route():
+
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return jsonify({
+            "error": "Please send valid JSON."
+        }), 400
+
+    description = data.get("description")
+
+    if not isinstance(description, str) or not description.strip():
+        return jsonify({
+            "error": "A complaint description is required."
+        }), 400
+
+    # The frontend translates the complaint into English
+    # before calling this existing classifier.
+
+    result = classify_complaint(description.strip())
+
+    classifier_category = result.get("category")
+
+    if classifier_category is None:
+        return jsonify({
+            "category": None,
+            "classifier_category": None,
+            "confidence": result.get("confidence", 0.0),
+            "needs_confirmation": True,
+            "message": result.get(
+                "message",
+                "Please enter a valid complaint description."
+            )
+        }), 200
+
+    frontend_category = CLASSIFIER_CATEGORY_MAP.get(
+        classifier_category
+    )
+
+    if frontend_category is None:
+        return jsonify({
+            "error": "The classifier returned an unsupported category.",
+            "classifier_category": classifier_category,
+            "needs_confirmation": True
+        }), 500
+
+    return jsonify({
+        "category": frontend_category,
+        "classifier_category": classifier_category,
+        "confidence": result.get("confidence", 0.0),
+        "needs_confirmation": result.get("needs_confirmation", True),
+        "message": result.get(
+            "message",
+            "Classification completed."
+        )
+    }), 200
+
+# ==========================================
+# AI TRANSLATION
+# ==========================================
+
+@app.route("/api/translate", methods=["POST"])
+@token_required
+def translate_complaint_route():
+
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid request."}), 400
+
+    original_text = data.get("text", "")
+    language = str(data.get("language", "en")).lower()
+
+    if not isinstance(original_text, str) or not original_text.strip():
+        return jsonify({"error": "Complaint text is required."}), 400
+
+    original_text = original_text.strip()
+
+    if any("\u0c00" <= char <= "\u0c7f" for char in original_text):
+        language = "te"
+    elif any("\u0900" <= char <= "\u097f" for char in original_text):
+        language = "hi"
+
+    try:
+        english_text = translate_to_english(original_text, language)
+
+        return jsonify({
+            "original_text": original_text,
+            "detected_language": language,
+            "english_text": english_text
+        }), 200
+
+    except Exception:
+        app.logger.exception("Translation failed")
+        return jsonify({
+            "error": "Translation failed. Please try again."
+        }), 500
+# ==========================================
 # REGISTER
 # ==========================================
 
@@ -205,7 +423,9 @@ def register():
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict):
-        return jsonify({"error": "Please send valid JSON."}), 400
+        return jsonify({
+            "error": "Please send valid JSON."
+        }), 400
 
     name = data.get("name")
     email = data.get("email")
@@ -223,7 +443,9 @@ def register():
     email = email.strip().lower()
 
     if not name or not email or not password:
-        return jsonify({"error": "All fields are required."}), 400
+        return jsonify({
+            "error": "All fields are required."
+        }), 400
 
     if len(password) < 8:
         return jsonify({
@@ -231,7 +453,9 @@ def register():
         }), 400
 
     if "@" not in email or "." not in email.split("@")[-1]:
-        return jsonify({"error": "Enter a valid email address."}), 400
+        return jsonify({
+            "error": "Enter a valid email address."
+        }), 400
 
     connection = get_connection()
 
@@ -265,7 +489,10 @@ def register():
     except Exception:
         connection.rollback()
         app.logger.exception("Registration failed")
-        return jsonify({"error": "Registration failed."}), 500
+
+        return jsonify({
+            "error": "Registration failed."
+        }), 500
 
     finally:
         connection.close()
@@ -281,7 +508,9 @@ def login():
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict):
-        return jsonify({"error": "Please send valid JSON."}), 400
+        return jsonify({
+            "error": "Please send valid JSON."
+        }), 400
 
     email = data.get("email")
     password = data.get("password")
@@ -349,7 +578,9 @@ def profile():
         """, (g.current_user_id,)).fetchone()
 
         if user is None:
-            return jsonify({"error": "User not found."}), 404
+            return jsonify({
+                "error": "User not found."
+            }), 404
 
         return jsonify({
             "message": "Profile retrieved successfully!",
@@ -371,7 +602,9 @@ def submit_complaint():
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict):
-        return jsonify({"error": "Please send valid JSON."}), 400
+        return jsonify({
+            "error": "Please send valid JSON."
+        }), 400
 
     category = data.get("category")
     description = data.get("description")
@@ -392,7 +625,9 @@ def submit_complaint():
     language = language.strip()
 
     if not all([category, description, location, language]):
-        return jsonify({"error": "All fields are required."}), 400
+        return jsonify({
+            "error": "All fields are required."
+        }), 400
 
     connection = get_connection()
 
@@ -506,7 +741,9 @@ def update_complaint_status(complaint_id):
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict):
-        return jsonify({"error": "Please send valid JSON."}), 400
+        return jsonify({
+            "error": "Please send valid JSON."
+        }), 400
 
     status = data.get("status")
 
@@ -527,7 +764,9 @@ def update_complaint_status(complaint_id):
         """, (status, complaint_id))
 
         if cursor.rowcount == 0:
-            return jsonify({"error": "Complaint not found."}), 404
+            return jsonify({
+                "error": "Complaint not found."
+            }), 404
 
         connection.commit()
 

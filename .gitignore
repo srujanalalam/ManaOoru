@@ -31,3 +31,11 @@ Thumbs.db
 
 # Logs
 *.log
+# Python environment and secrets
+.env.local
+*.pem
+*.key
+
+# Model and temporary files
+**/.cache/
+*.tmp
